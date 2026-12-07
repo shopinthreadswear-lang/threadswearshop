@@ -1,8 +1,11 @@
 node_modules
 .next
 out
-.env
-.env.local
+# Environment files hold secrets — only the blank template is tracked
+.env*
+!.env.example
+*.pem
+*.key
 .data
 *.tsbuildinfo
 next-env.d.ts

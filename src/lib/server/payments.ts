@@ -1,16 +1,20 @@
 import "server-only";
 import crypto from "crypto";
+import Razorpay from "razorpay";
 
 /**
  * Payment gateway abstraction.
  * - `sandbox`: simulated test gateway. Used in local development, or in production only when PAYMENT_PROVIDER=sandbox
  *   is set on purpose. Otherwise the live site takes no online payments (cash on delivery and gift cards only),
  *   so an order can never be marked paid without real money.
- * - `razorpay` / `stripe`: implement `createIntent` + `verify` with the official SDKs.
+ * - `razorpay`: Standard Web Checkout. The order is created in /api/create-order, the customer pays in Razorpay's
+ *   window, and /api/verify-payment checks the signature before the order is saved as paid. `charge()` below therefore
+ *   never marks an online order as paid: the only path to a paid Razorpay order is the verify route.
+ * - `stripe`: implement `createIntent` + `verify` with the official SDK.
  *   Keys are read from env only — never shipped to the client except publishable ids.
  */
 export type PaymentInput = {
-  method: "upi" | "card" | "netbanking" | "wallet" | "cod" | "giftcard";
+  method: "upi" | "card" | "netbanking" | "wallet" | "online" | "cod" | "giftcard";
   amount: number; // INR
   orderId: string;
   details?: { cardNumber?: string; vpa?: string; bank?: string; wallet?: string };
@@ -35,11 +39,10 @@ const sandbox: Gateway = {
 };
 
 const razorpay: Gateway = {
-  async charge() {
-    if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) return { ok: false, error: "Payments are temporarily unavailable." };
-    // 1. Create a Razorpay order server-side (POST /v1/orders) with amount in paise.
-    // 2. Return order_id to client to open Checkout; 3. verify razorpay_signature via HMAC-SHA256 in a webhook.
-    return { ok: false, error: "Razorpay integration pending configuration." };
+  async charge({ method }) {
+    if (method === "cod") return { ok: true, reference: `cod_${crypto.randomBytes(5).toString("hex")}`, status: "cod" };
+    // Online payments are completed in Razorpay's checkout window and confirmed by /api/verify-payment — never here.
+    return { ok: false, error: "Please complete your payment in the secure Razorpay window." };
   },
 };
 
@@ -76,4 +79,35 @@ export function gateway(): Gateway {
     default:
       return sandbox;
   }
+}
+
+// ─── Razorpay Standard Web Checkout helpers ───────────────────────────────────────────────
+
+/** True when Razorpay is the chosen provider and both keys are present. */
+export function usingRazorpay() {
+  return process.env.PAYMENT_PROVIDER === "razorpay" && !!process.env.RAZORPAY_KEY_ID?.trim() && !!process.env.RAZORPAY_KEY_SECRET?.trim();
+}
+
+/** Server-side Razorpay API client. The key secret never leaves the server. */
+export function razorpayClient() {
+  const key_id = process.env.RAZORPAY_KEY_ID?.trim();
+  const key_secret = process.env.RAZORPAY_KEY_SECRET?.trim();
+  if (!key_id || !key_secret) return null;
+  return new Razorpay({ key_id, key_secret });
+}
+
+/** HMAC-SHA256(order_id + "|" + payment_id, KEY_SECRET) compared in constant time with the signature Razorpay returned. */
+export function verifyRazorpaySignature(orderId: string, paymentId: string, signature: string) {
+  const secret = process.env.RAZORPAY_KEY_SECRET?.trim();
+  if (!secret) return false;
+  const expected = crypto.createHmac("sha256", secret).update(`${orderId}|${paymentId}`).digest("hex");
+  const a = Buffer.from(expected);
+  const b = Buffer.from(signature);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+/** The Razorpay SDK rejects with `{ statusCode, error: { description } }`. */
+export function razorpayError(e: unknown): { status: number; description: string } {
+  const err = e as { statusCode?: number; error?: { description?: string } } | undefined;
+  return { status: err?.statusCode ?? 500, description: err?.error?.description ?? (e instanceof Error ? e.message : "Unknown error") };
 }

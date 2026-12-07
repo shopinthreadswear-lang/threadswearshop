@@ -11,14 +11,15 @@ import { OrderSummary } from "@/components/cart/OrderSummary";
 import { PromoCode } from "@/components/cart/PromoCode";
 import { Check, Lock, Shield, ReturnIcon, ChevronDown } from "@/components/ui/Icons";
 import { computeTotals, deliveryOptions, type DeliveryMethod } from "@/lib/pricing";
-import { commerce, formatINR } from "@/lib/site";
+import { commerce, formatINR, site } from "@/lib/site";
 import { cardBrand, isEmail, isPhone, luhn, validExpiry } from "@/lib/validation";
 import { GIFT_CARD_ID } from "@/lib/giftcards";
 import { track } from "@/lib/analytics";
+import { loadRazorpay, type RazorpaySuccess } from "@/lib/razorpay-client";
 import { cn } from "@/lib/cn";
 
 type Step = 1 | 2 | 3 | 4 | 5;
-type PayMethod = "upi" | "card" | "netbanking" | "wallet" | "cod" | "giftcard";
+type PayMethod = "upi" | "card" | "netbanking" | "wallet" | "online" | "cod" | "giftcard";
 const STEPS = ["Contact", "Shipping", "Delivery", "Payment", "Review"];
 const BANKS = ["HDFC Bank", "ICICI Bank", "State Bank of India", "Axis Bank", "Kotak Mahindra Bank", "Yes Bank", "IndusInd Bank"];
 const WALLETS = ["Paytm", "PhonePe", "Amazon Pay", "Mobikwik"];
@@ -57,7 +58,8 @@ function Panel({ open, children }: { open: boolean; children: React.ReactNode })
   );
 }
 
-export function CheckoutForm({ online = true }: { online?: boolean }) {
+/** `razorpay`: card / UPI / net banking / wallet details are collected in Razorpay's own secure window, not on this page. */
+export function CheckoutForm({ online = true, razorpay = false }: { online?: boolean; razorpay?: boolean }) {
   const router = useRouter();
   const { lines, subtotal, promo, user, hydrated, clearCart } = useStore();
   const [step, setStep] = useState<Step>(1);
@@ -66,7 +68,7 @@ export function CheckoutForm({ online = true }: { online?: boolean }) {
   const [selectedAddressId, setSelectedAddressId] = useState<string | "new">("new");
   const [saveAddress, setSaveAddress] = useState(true);
   const [delivery, setDelivery] = useState<DeliveryMethod>("standard");
-  const [method, setMethod] = useState<PayMethod>(online ? "upi" : "cod");
+  const [method, setMethod] = useState<PayMethod>(online ? (razorpay ? "online" : "upi") : "cod");
   const [pay, setPay] = useState({ vpa: "", card: "", expiry: "", cvv: "", holder: "", bank: BANKS[0], wallet: WALLETS[0], giftCode: "" });
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [placing, setPlacing] = useState(false);
@@ -131,6 +133,8 @@ export function CheckoutForm({ online = true }: { online?: boolean }) {
 
   const payLabel = () => {
     switch (method) {
+      case "online":
+        return "Pay online · UPI, Card, Net Banking, Wallets";
       case "upi":
         return `UPI · ${pay.vpa}`;
       case "card":
@@ -163,6 +167,78 @@ export function CheckoutForm({ online = true }: { online?: boolean }) {
     next(5);
   };
 
+  const orderPayload = () => ({
+    lines: lines.map(({ productId, color, size, quantity, giftCard }) => ({ productId, color, size, quantity, giftCard })),
+    contact: { email: contact.email, phone: contact.phone },
+    address,
+    saveAddress: !!user && selectedAddressId === "new" && saveAddress,
+    delivery,
+    // Card data is never sent to our server: Razorpay collects it in its own window. Only the last four digits reach us in sandbox mode.
+    payment: { method, vpa: pay.vpa || undefined, cardNumber: method === "card" ? pay.card.replace(/\D/g, "").slice(-4) : undefined, bank: pay.bank, wallet: pay.wallet, giftCardCode: pay.giftCode || undefined, label: payLabel() },
+    promoCode: promo?.code ?? "",
+  });
+
+  const finishOrder = (json: { orderId: string; token: string; total: number }) => {
+    track({ name: "purchase", transaction_id: json.orderId, value: json.total, coupon: promo?.code, shipping: totals.shipping, tax: totals.tax, items: lines.map((l) => ({ item_id: l.productId, item_name: resolveLine(l)?.name ?? "", price: resolveLine(l)?.price ?? 0, quantity: l.quantity })) });
+    router.push(`/order-confirmation/${json.orderId}?t=${json.token}`);
+    setTimeout(clearCart, 400);
+  };
+
+  /** Razorpay Standard Checkout: create the order on the server → open the payment window → verify the signature on the server. */
+  const payWithRazorpay = async () => {
+    const key = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
+    if (!key) throw new Error("Online payments aren’t set up yet. Please choose another payment method.");
+    const payload = orderPayload();
+
+    const [res, loaded] = await Promise.all([
+      fetch("/api/create-order", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }),
+      loadRazorpay(),
+    ]);
+    const created = await res.json();
+    if (!created.ok) {
+      if (res.status === 402 || res.status === 422) setStep(4);
+      throw new Error(created.error ?? "We couldn’t start your payment. Please try again.");
+    }
+    if (!loaded || !window.Razorpay) throw new Error("We couldn’t load the secure payment window. Check your connection (or disable ad blockers) and try again.");
+
+    const rzp = new window.Razorpay({
+      key,
+      order_id: created.order_id,
+      amount: created.amount,
+      currency: created.currency,
+      name: site.shortName,
+      description: "Order payment",
+      prefill: { name: address.fullName, email: contact.email, contact: contact.phone },
+      theme: { color: "#111111" },
+      handler: async (response: RazorpaySuccess) => {
+        setOrderError(null);
+        try {
+          const vr = await fetch("/api/verify-payment", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...payload, ...response }) });
+          const json = await vr.json();
+          if (!json.ok) {
+            setOrderError(json.error ?? "We couldn’t confirm your payment.");
+            setPlacing(false);
+            return;
+          }
+          finishOrder(json);
+        } catch {
+          setOrderError(`We couldn’t confirm your payment. Please don’t pay again — contact ${site.email} with payment reference ${response.razorpay_payment_id}.`);
+          setPlacing(false);
+        }
+      },
+      modal: {
+        // The customer closed the window without paying.
+        ondismiss: () => {
+          setOrderError("Payment cancelled. You haven’t been charged — you can try again when you’re ready.");
+          setPlacing(false);
+        },
+      },
+    });
+    // A failed attempt (declined card, UPI timeout…) leaves the window open so they can retry; just tell them why.
+    rzp.on("payment.failed", (r) => setOrderError(r.error?.description ?? "Your payment failed. Please try another method."));
+    rzp.open();
+  };
+
   const placeOrder = async () => {
     if (!agree) {
       setOrderError("Please accept the Terms & Conditions to continue.");
@@ -171,20 +247,11 @@ export function CheckoutForm({ online = true }: { online?: boolean }) {
     setPlacing(true);
     setOrderError(null);
     try {
-      const res = await fetch("/api/orders", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          lines: lines.map(({ productId, color, size, quantity, giftCard }) => ({ productId, color, size, quantity, giftCard })),
-          contact: { email: contact.email, phone: contact.phone },
-          address,
-          saveAddress: !!user && selectedAddressId === "new" && saveAddress,
-          delivery,
-          // Card data is tokenised by the gateway in production; only the last four digits reach our server.
-          payment: { method, vpa: pay.vpa || undefined, cardNumber: method === "card" ? pay.card.replace(/\D/g, "").slice(-4) : undefined, bank: pay.bank, wallet: pay.wallet, giftCardCode: pay.giftCode || undefined, label: payLabel() },
-          promoCode: promo?.code ?? "",
-        }),
-      });
+      if (method === "online") {
+        await payWithRazorpay(); // `placing` stays on while the payment window is open
+        return;
+      }
+      const res = await fetch("/api/orders", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(orderPayload()) });
       const json = await res.json();
       if (!json.ok) {
         setOrderError(json.error ?? "Your payment could not be completed.");
@@ -192,11 +259,9 @@ export function CheckoutForm({ online = true }: { online?: boolean }) {
         setPlacing(false);
         return;
       }
-      track({ name: "purchase", transaction_id: json.orderId, value: json.total, coupon: promo?.code, shipping: totals.shipping, tax: totals.tax, items: lines.map((l) => ({ item_id: l.productId, item_name: resolveLine(l)?.name ?? "", price: resolveLine(l)?.price ?? 0, quantity: l.quantity })) });
-      router.push(`/order-confirmation/${json.orderId}?t=${json.token}`);
-      setTimeout(clearCart, 400);
-    } catch {
-      setOrderError("Something went wrong. Please try again.");
+      finishOrder(json);
+    } catch (e) {
+      setOrderError(e instanceof Error && e.message ? e.message : "Something went wrong. Please try again.");
       setPlacing(false);
     }
   };
@@ -434,10 +499,14 @@ export function CheckoutForm({ online = true }: { online?: boolean }) {
                   <legend className="sr-only">Payment method</legend>
                   {(
                     [
-                      ["upi", "UPI", "Google Pay, PhonePe, Paytm & all UPI apps"],
-                      ["card", "Credit / Debit Card", "Visa, Mastercard, RuPay, Amex"],
-                      ["netbanking", "Net Banking", "All major Indian banks"],
-                      ["wallet", "Wallets", "Paytm, PhonePe, Amazon Pay"],
+                      ...((razorpay
+                        ? [["online", "Pay Online", "UPI, Cards, Net Banking & Wallets — secured by Razorpay"]]
+                        : [
+                            ["upi", "UPI", "Google Pay, PhonePe, Paytm & all UPI apps"],
+                            ["card", "Credit / Debit Card", "Visa, Mastercard, RuPay, Amex"],
+                            ["netbanking", "Net Banking", "All major Indian banks"],
+                            ["wallet", "Wallets", "Paytm, PhonePe, Amazon Pay"],
+                          ]) as [PayMethod, string, string][]),
                       ["giftcard", "Threads Wear Gift Card", "Redeem your gift card balance"],
                       ["cod", "Cash on Delivery", codAllowed ? `₹${commerce.codFee} handling fee` : `Available on orders up to ₹${commerce.codLimit.toLocaleString("en-IN")}`],
                     ] as [PayMethod, string, string][]
@@ -458,6 +527,9 @@ export function CheckoutForm({ online = true }: { online?: boolean }) {
                           {method === m && m !== "cod" && (
                             <motion.div initial={{ height: 0 }} animate={{ height: "auto" }} exit={{ height: 0 }} transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }} className="overflow-hidden bg-paper">
                               <div className="grid gap-4 px-5 pb-5 sm:grid-cols-2">
+                                {m === "online" && (
+                                  <p className="text-[12.5px] text-muted sm:col-span-2">You’ll choose UPI, card, net banking or wallet in Razorpay’s secure payment window after you review your order. Card details never touch our servers.</p>
+                                )}
                                 {m === "upi" && (
                                   <div className="sm:col-span-2">
                                     <label htmlFor="vpa" className="field-label">UPI ID</label>

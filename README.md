@@ -161,7 +161,7 @@ read any customer data; only the server, with the secret key, can.
 
 1. **Database:** run `supabase/schema.sql` in Supabase. Then re-implement `read`/`write` in `src/lib/server/store.ts` against Supabase with the service-role key (server only). Each JSON collection maps to a table. The JSON store is single-instance and is meant for local use and demos only; on Vercel it writes to `/tmp` and does not persist.
 2. **Auth:** keep the current scrypt + signed-cookie sessions, or switch `lib/server/auth.ts` to Supabase Auth (the `profiles` table already references `auth.users`). Wire password-reset emails in `api/auth/forgot` (in development the reset link is logged to the console instead).
-3. **Payments:** set `PAYMENT_PROVIDER=razorpay` or `stripe` and implement the adapter in `lib/server/payments.ts` (create the order/intent server-side, confirm on the client, fulfil on the webhook).
+3. **Payments:** Razorpay is built in (see *Payments* below). For Stripe, implement the adapter in `lib/server/payments.ts` (create the intent server-side, confirm on the client, fulfil on the webhook).
 4. **Email/SMS:** forward newsletter sign-ups, order confirmations, stock alerts and contact messages from their route handlers to your provider.
 5. **Photography:** `src/data/images.ts` currently uses Unsplash placeholder photography as stand-ins. Replace every entry with Threads Wear campaign and product photography (and your own CDN loader in `src/lib/image-loader.ts`) **before launch**.
 6. **Admin:** the schema already covers products, variants, inventory, collections, orders, returns, coupons, reviews (with moderation status), banners, journal, campaigns and subscribers, so an admin dashboard can be added as an `(admin)` route group behind `role = 'admin'`.
@@ -169,7 +169,26 @@ read any customer data; only the server, with the secret key, can.
 
 ## Payments
 
-The live site takes **cash on delivery and gift cards only** until a real gateway is connected: card, UPI, net
-banking and wallets are hidden at checkout and refused by the server. Set `PAYMENT_PROVIDER=razorpay` with
-`RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` once the Razorpay integration in `src/lib/server/payments.ts` is finished.
-In local development the simulated `sandbox` gateway is used so checkout can be tested.
+Without a gateway configured, the live site takes **cash on delivery and gift cards only**. In local development
+the simulated `sandbox` gateway is used so checkout can be tested.
+
+### Razorpay (Standard Web Checkout)
+
+Set these (see `.env.example`; `.env` is git-ignored):
+
+```
+PAYMENT_PROVIDER=razorpay
+RAZORPAY_KEY_ID=rzp_test_…
+RAZORPAY_KEY_SECRET=…                  # server only
+NEXT_PUBLIC_RAZORPAY_KEY_ID=rzp_test_… # same as RAZORPAY_KEY_ID; inlined at build time, so set it before `next build`
+```
+
+Flow at checkout ("Pay Online"):
+
+1. `POST /api/create-order` — re-prices the bag on the server (the browser never sends an amount) and creates the Razorpay order in paise.
+2. The browser opens Razorpay's payment window (`checkout.js`, loaded on demand) with that `order_id`.
+3. `POST /api/verify-payment` — checks `HMAC-SHA256(order_id|payment_id, KEY_SECRET)`, confirms the Razorpay order amount equals the server-side total, and only then saves the order as paid (idempotent on the payment id).
+
+`/api/orders` can never mark an online order as paid; it only handles cash on delivery and gift cards.
+Capture payments automatically in the Razorpay dashboard (Settings → Payment capture), otherwise authorised payments are refunded after a few days.
+There is no webhook yet: if a customer's browser closes after paying but before verification, the payment appears in the Razorpay dashboard without an order.

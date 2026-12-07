@@ -160,7 +160,7 @@ export type Order = {
   items: OrderItem[];
   shippingAddress: Omit<Address, "id" | "label" | "isDefault">;
   delivery: { method: "standard" | "express"; label: string; eta: string };
-  payment: { method: string; label: string; status: "paid" | "pending" | "cod"; reference?: string };
+  payment: { method: string; label: string; status: "paid" | "pending" | "cod"; reference?: string; /** Razorpay order id (order_xxx) for online payments. */ gatewayOrderId?: string };
   totals: { subtotal: number; discount: number; shipping: number; codFee: number; tax: number; total: number };
   promoCode?: string;
   status: OrderStatus;
